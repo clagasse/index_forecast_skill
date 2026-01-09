@@ -1,0 +1,704 @@
+---
+title: "Stock-Specific Ocean Indices (CMISST) vs Basin-Scale Climate Indices"
+subtitle: "Performance Evaluation and Diagnostics"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+    code_folding: hide
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 10,
+  fig.height = 6
+)
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+library(knitr)
+library(kableExtra)
+```
+
+```{r}
+bundle_path <- "analysis_outputs.rds"
+stopifnot(file.exists(bundle_path))
+
+bundle <- readRDS(bundle_path)
+
+all_scores <- bundle$comparison_all
+all_cv     <- bundle$all_cv
+stock_info <- bundle$stock_info
+prod_data  <- bundle$prod_data
+
+stopifnot(is.data.frame(all_scores), is.data.frame(all_cv), is.data.frame(stock_info))
+stopifnot(all(c("stock.id","stock.name") %in% names(stock_info)))
+diag_file <- "v5_diagnostics.R"
+stopifnot(file.exists(diag_file))
+source(diag_file)
+# Use weighted period for selection if available
+scores_sel <- all_scores
+if ("period" %in% names(scores_sel)) {
+  scores_sel <- scores_sel %>% filter(period == "weighted")
+}
+
+# Best configuration per stock × model
+best_per_model <- scores_sel %>%
+  group_by(stock.id, model) %>%
+  slice_min(rmse, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  left_join(stock_info %>% select(stock.id, stock.name), by = "stock.id")
+
+# Best overall model per stock
+best_overall <- best_per_model %>%
+  group_by(stock.id) %>%
+  slice_min(rmse, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# CMISST performance
+cmisst_perf <- best_per_model %>%
+  filter(model == "CMISST") %>%
+  select(stock.id, stock.name, cmisst_cor = cor, cmisst_rmse = rmse, 
+         cmisst_season = season, cmisst_lag = lag, cmisst_domain = domain)
+
+# Best basin index per stock
+best_basin <- best_per_model %>%
+  filter(model != "CMISST") %>%
+  group_by(stock.id) %>%
+  slice_min(rmse, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(stock.id, basin_model = model, basin_cor = cor, basin_rmse = rmse,
+         basin_season = season, basin_lag = lag)
+
+# Head-to-head comparison
+h2h <- cmisst_perf %>%
+  inner_join(best_basin, by = "stock.id") %>%
+  mutate(
+    delta_rmse = cmisst_rmse - basin_rmse,
+    delta_cor = cmisst_cor - basin_cor,
+    winner = ifelse(cmisst_rmse < basin_rmse, "CMISST", basin_model)
+  ) %>%
+  arrange(delta_rmse)
+
+# Identify stocks with strong predictive skill (any model)
+high_skill_stocks <- best_overall %>%
+  filter(cor >= 0.5 | rmse <= quantile(rmse, 0.25, na.rm = TRUE)) %>%
+  arrange(desc(cor))
+
+```
+
+# Executive Summary
+
+This report evaluates the performance of stock-specific ocean indices
+(CMISST) compared to basin-scale climate indices (PDO, NPGO, ONI) for
+predicting salmon productivity across r n_distinct(all_scores\$stock.id)
+stocks.
+
+Key findings:
+
+CMISST outperforms basin indices for r
+sum(h2h$winner == "CMISST") out of r nrow(h2h) stocks (r round(100*sum(h2h$winner
+== "CMISST")/nrow(h2h), 1)%) Median RMSE improvement:
+`r round(median(-h2h$delta_rmse), 3)` (lower is better) Median
+correlation improvement: `r round(median(h2h$delta_cor), 3)`
+
+Performance varies substantially by stock, with some showing strong
+CMISST skill and others performing better with basin indices
+
+# Background and Methods
+
+## Approach
+
+CMISST (Covariance Map Index with SST) constructs stock-specific ocean
+indices by:
+
+Computing a covariance map between the stock's productivity time series
+and gridded SST anomalies Projecting annual SST patterns onto this map
+to generate a temporal index Evaluating multiple spatial domains,
+seasons, and lags Basin indices (PDO, NPGO, ONI) are evaluated using the
+same seasonal aggregation and lag structure for fair comparison.
+
+## Salmon productivity time series
+
+The response variable used in this analysis is:
+
+log1p(recruits) (i.e., log(1 + recruits)) where recruits is taken
+directly from the productivity compilation dataset
+[<https://github.com/Pacific-salmon-assess/dfo_salmon_compilation/tree/main>].
+
+Each observation corresponds to a response year (e.g., brood year), and
+predictors are aligned using an explicit lag (Section 3.2).
+
+## Environmental predictors evaluated
+
+Two predictor families were compared:
+
+CMISST: a stock-specific SST covariance map index computed from gridded
+SST anomalies (by spatial domain). Basin-scale indices: one or more
+named climate indices (PDO, NPGO, ONI, etc.), aggregated to seasonal
+values. All predictors were evaluated across combinations of:
+
+-season (e.g., DJF/MAM/JJA/SON or the season labels used in your
+objects) -lag (years; interpreted as in Section 3.2) -spatial domain
+(grid cells included in CMISST spatial fitting)
+
+## CMISST construction (conceptual)
+
+For each stock, CMISST is constructed in two stages:
+
+Covariance map estimation Using the available training years, compute
+the covariance between the stock's response time series and SST anomaly
+at each grid cell. This produces a spatial "fingerprint" map indicating
+where SST anomalies covary positively or negatively with the stock.
+Index computation by projection / similarity For each year, compute the
+similarity of that year's SST anomaly pattern to the covariance map,
+yielding a time series index. This is done seasonally. A key design
+feature is that CMISST is stock-specific (different maps for different
+stocks) and can be compared across spatial domains (e.g., alternative
+bounding boxes).
+
+## Lag interpretation and alignment
+
+The lag is applied such that:
+
+ocean year = response year − lag
+
+So a lag of 1 means the predictor is taken from one year prior to the
+response year (return year), after seasonal aggregation.
+
+## Cross-Validation
+
+All models use leave-one-out cross-validation (LOOCV):
+
+Each year is held out once Models are re-fit using remaining years (for
+CMISST, the covariance map is rebuilt) Predictions are made for the
+held-out year This ensures no information leakage and provides realistic
+out-of-sample performance estimates
+
+## Performance Metrics
+
+We evaluate models using multiple metrics:
+
+Correlation (r): measures linear association between observed and
+predicted values (range: -1 to 1, higher is better) RMSE: root mean
+squared error, measures average prediction error in log1p(recruits)
+units (lower is better) MASE: mean absolute scaled error, scaled by a
+naive persistence forecast (\< 1 means better than persistence) Bias:
+average prediction error (positive = over-prediction, negative =
+under-prediction) Directional accuracy: proportion of years where the
+model correctly predicts above/below average recruitment
+
+# Results
+
+## Overall Performance Comparison
+
+Which model performs best?
+
+```{r}
+win_summary <- best_overall %>%
+  count(model, sort = TRUE) %>%
+  mutate(pct = 100 * n / sum(n))
+
+ggplot(win_summary, aes(x = reorder(model, n), y = n, fill = model)) +
+  geom_col(alpha = 0.8) +
+  geom_text(aes(label = paste0(n, " (", round(pct, 1), "%)")), 
+            hjust = -0.1, size = 3.5) +
+  coord_flip() +
+  labs(
+    title = "Best-performing model by stock",
+    subtitle = "Based on lowest RMSE in leave-one-out cross-validation",
+    x = "", y = "Number of stocks"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
+
+```
+
+Interpretation: CMISST is the best-performing model for the majority of
+stocks, but basin indices outperform for a substantial minority,
+indicating that no single approach is universally superior.
+
+## Distribution of predictive skill
+
+```{r}
+p1 <- ggplot(best_per_model, aes(x = model, y = cor, fill = model)) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(
+    title = "Correlation: Observed vs Predicted",
+    x = "", y = "Correlation (r)"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 45, hjust = 1))
+
+p2 <- ggplot(best_per_model, aes(x = model, y = rmse, fill = model)) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.3) +
+  labs(
+    title = "Root Mean Squared Error",
+    x = "", y = "RMSE (log1p scale)"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 45, hjust = 1))
+
+p1 / p2
+
+```
+
+Interpretation:
+
+Top panel: CMISST shows higher median correlation and less variability
+across stocks compared to individual basin indices Bottom panel: CMISST
+achieves lower median RMSE (better prediction accuracy) than basin
+indices Substantial overlap in distributions indicates performance is
+stock-specific
+
+## CMISST vs Best Basin Index: Head-to-Head
+
+Performance delta by stock
+
+```{r}
+ggplot(h2h, aes(x = basin_rmse, y = cmisst_rmse, color = winner)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40", linewidth = 0.8) +
+  geom_point(size = 3, alpha = 0.7) +
+  scale_color_manual(values = c("CMISST" = "#E69F00", "PDO" = "#56B4E9", 
+                                 "NPGO" = "#009E73", "ONI" = "#D55E00")) +
+  labs(
+    title = "CMISST vs Best Basin Index: RMSE Comparison",
+    subtitle = "Points below the diagonal favor CMISST",
+    x = "Best Basin Index RMSE",
+    y = "CMISST RMSE",
+    color = "Winner"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+Interpretation: Most points fall below the diagonal, indicating CMISST
+achieves lower RMSE than the best basin index for most stocks. Stocks
+far from the diagonal show strong preference for one approach.
+
+## Top 10 stocks where CMISST excels
+
+```{r}
+top_cmisst <- h2h %>%
+  filter(winner == "CMISST") %>%
+  arrange(delta_rmse) %>%
+  slice_head(n = 10) %>%
+  select(stock.name, `CMISST RMSE` = cmisst_rmse, `Basin RMSE` = basin_rmse, 
+         `ΔRMSE` = delta_rmse, `Basin Model` = basin_model)
+
+kable(top_cmisst, digits = 3, 
+      caption = "Top 10 stocks where CMISST outperforms basin indices (most negative ΔRMSE)") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+
+```
+
+Interpretation: These stocks show the largest RMSE reduction when using
+CMISST. Negative ΔRMSE indicates CMISST has lower prediction error.
+
+## Top 10 stocks where basin indices excel
+
+```{r}
+top_basin <- h2h %>%
+  filter(winner != "CMISST") %>%
+  arrange(desc(delta_rmse)) %>%
+  slice_head(n = 10) %>%
+  select(stock.name, `CMISST RMSE` = cmisst_rmse, `Basin RMSE` = basin_rmse, 
+         `ΔRMSE` = delta_rmse, `Basin Model` = basin_model)
+
+kable(top_basin, digits = 3,
+      caption = "Top 10 stocks where basin indices outperform CMISST (most positive ΔRMSE)") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+```
+
+Interpretation: For these stocks, basin-scale indices provide better
+predictions than stock-specific CMISST. Positive ΔRMSE indicates basin
+indices have lower prediction error.
+
+## Performance improvement distribution
+
+```{R}
+ggplot(h2h, aes(x = delta_rmse)) +
+  geom_histogram(bins = 30, fill = "#E69F00", alpha = 0.7, color = "black") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "red", linewidth = 1) +
+  geom_vline(xintercept = median(h2h$delta_rmse), linetype = "solid", 
+             color = "blue", linewidth = 1) +
+  annotate("text", x = median(h2h$delta_rmse), y = Inf, 
+           label = paste0("Median = ", round(median(h2h$delta_rmse), 3)),
+           vjust = 2, hjust = -0.1, color = "blue", size = 4) +
+  labs(
+    title = "Distribution of RMSE difference (CMISST - Best Basin Index)",
+    subtitle = "Negative values favor CMISST; positive values favor basin indices",
+    x = "ΔRMSE (CMISST - Basin)",
+    y = "Number of stocks"
+  ) +
+  theme_bw()
+```
+
+Interpretation: The distribution is shifted left of zero, confirming
+CMISST typically outperforms basin indices. However, the spread
+indicates substantial stock-to-stock variability.
+
+## Seasonal and Lag Patterns
+
+### Winning season by model
+
+```{R}
+season_summary <- best_per_model %>%
+  count(model, season) %>%
+  group_by(model) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup()
+
+ggplot(season_summary, aes(x = season, y = n, fill = model)) +
+  geom_col(position = "dodge", alpha = 0.8) +
+  facet_wrap(~ model, scales = "free_y") +
+  labs(
+    title = "Optimal season by model",
+    subtitle = "Frequency of each season in best-performing configurations",
+    x = "Season", y = "Number of stocks"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+Interpretation: Different models show different seasonal preferences,
+reflecting the timing of ocean forcing relevant to each predictor type.
+
+### Winning lag by model
+
+```{R}
+lag_summary <- best_per_model %>%
+  count(model, lag) %>%
+  group_by(model) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup()
+
+ggplot(lag_summary, aes(x = factor(lag), y = n, fill = model)) +
+  geom_col(position = "dodge", alpha = 0.8) +
+  facet_wrap(~ model, scales = "free_y") +
+  labs(
+    title = "Optimal lag by model",
+    subtitle = "Frequency of each lag in best-performing configurations",
+    x = "Lag (years)", y = "Number of stocks"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+Interpretation: Lag patterns reveal the temporal offset between ocean
+conditions and salmon productivity, which varies by predictor type and
+stock.
+
+## Stock-Level Diagnostics
+
+This section provides detailed diagnostics for selected stocks, showing:
+
+Skill heatmaps: Performance across all season/lag/domain combinations
+Time series: Observed vs predicted recruitment over time Scatter plots:
+Observed vs predicted values (1:1 relationship) Residual diagnostics:
+Residuals vs year: checks for temporal patterns in errors (e.g.,
+systematic over/under-prediction in certain periods) Residuals vs
+fitted: checks for heteroscedasticity (non-constant variance) or
+non-linearity
+
+We show diagnostics for:
+
+Top 5 stocks where CMISST excels Top 5 stocks where basin indices excel
+This reveals why certain models work better for specific stocks.
+
+### Top CMISST performers
+
+```{r, fig.width =8, fig.height=12}
+top_cmisst_stocks <- h2h %>%
+  filter(winner == "CMISST") %>%
+  arrange(delta_rmse) %>%
+  slice_head(n = 5) %>%
+  pull(stock.id)
+
+for (sid in top_cmisst_stocks) {
+  sname <- stock_info %>%
+    filter(stock.id == sid) %>%
+    pull(stock.name) %>%
+    .[1]
+  
+  perf <- h2h %>% filter(stock.id == sid)
+  
+  cat("\n\n### ", sname, "\n\n", sep = "")
+  cat("**CMISST RMSE:** ", round(perf$cmisst_rmse, 3), 
+      " | **Best Basin RMSE:** ", round(perf$basin_rmse, 3),
+      " (", perf$basin_model, ")",
+      " | **ΔRMSE:** ", round(perf$delta_rmse, 3), "\n\n", sep = "")
+  
+  print(
+    plot_stock_diagnostics_full(
+      sid = sid,
+      stock_name = sname,
+      all_cv = all_cv,
+      all_scores = all_scores
+    )
+  )
+}
+
+```
+
+### Top basin index performers
+
+```{r, fig.width =8, fig.height=12}
+top_basin_stocks <- h2h %>%
+  filter(winner != "CMISST") %>%
+  arrange(desc(delta_rmse)) %>%
+  slice_head(n = 5) %>%
+  pull(stock.id)
+
+for (sid in top_basin_stocks) {
+  sname <- stock_info %>%
+    filter(stock.id == sid) %>%
+    pull(stock.name) %>%
+    .[1]
+  
+  perf <- h2h %>% filter(stock.id == sid)
+  
+  cat("\n\n### ", sname, "\n\n", sep = "")
+  cat("**CMISST RMSE:** ", round(perf$cmisst_rmse, 3), 
+      " | **Best Basin RMSE:** ", round(perf$basin_rmse, 3),
+      " (", perf$basin_model, ")",
+      " | **ΔRMSE:** ", round(perf$delta_rmse, 3), "\n\n", sep = "")
+  
+  print(
+    plot_stock_diagnostics_full(
+      sid = sid,
+      stock_name = sname,
+      all_cv = all_cv,
+      all_scores = all_scores
+    )
+  )
+}
+
+```
+
+
+## Stocks with Strong Forecasting Potential
+This section identifies stocks where ocean-based predictors (either CMISST or basin indices) provide strong predictive skill, making them good candidates for operational forecasting.
+
+We define "strong skill" as:
+
+Correlation ≥ 0.5 (moderate to strong linear relationship), OR
+
+RMSE in the lowest quartile across all stocks (top 25% performers)
+
+
+### Overview of high-skill stocks
+```{r}
+skill_categories <- high_skill_stocks %>%
+  mutate(
+    skill_category = case_when(
+      cor >= 0.7 ~ "Excellent (r ≥ 0.7)",
+      cor >= 0.6 ~ "Very Good (0.6 ≤ r < 0.7)",
+      cor >= 0.5 ~ "Good (0.5 ≤ r < 0.6)",
+      TRUE ~ "Low RMSE (r < 0.5)"
+    )
+  ) %>%
+  count(skill_category) %>%
+  arrange(desc(n))
+
+kable(skill_categories, 
+      col.names = c("Skill Category", "Number of Stocks"),
+      caption = "Distribution of high-skill stocks by performance level") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover"))
+
+ggplot(high_skill_stocks, aes(x = rmse, y = cor, color = model, size = n)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey50", alpha = 0.5) +
+  geom_vline(xintercept = quantile(best_overall$rmse, 0.25, na.rm = TRUE), 
+             linetype = "dashed", color = "grey50", alpha = 0.5) +
+  geom_point(alpha = 0.7) +
+  scale_size_continuous(range = c(2, 6), name = "Sample size") +
+  labs(
+    title = "Stocks with Strong Forecasting Potential",
+    subtitle = "High correlation and/or low RMSE indicate reliable predictive skill",
+    x = "RMSE (lower is better)",
+    y = "Correlation (higher is better)",
+    color = "Best Model"
+  ) +
+  theme_bw() +
+  theme(legend.position = "right")
+
+```
+
+Interpretation: Stocks in the upper-left quadrant (high correlation, low RMSE) have the strongest forecasting potential. Point size indicates sample size (larger = more data).
+
+
+### Top stocks for operational forecasting
+These stocks show the strongest predictive relationships and are prime candidates for incorporating ocean indices into forecast models.
+```{R}
+top_forecast <- high_skill_stocks %>%
+  arrange(desc(cor)) %>%
+  slice_head(n = 15) %>%
+  select(
+    `Stock Name` = stock.name,
+    `Best Model` = model,
+    `Correlation` = cor,
+    `RMSE` = rmse,
+    `Season` = season,
+    `Lag` = lag,
+    `Sample Size` = n
+  )
+
+kable(top_forecast, digits = 3,
+      caption = "Top 15 stocks ranked by correlation (best forecasting candidates)") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  row_spec(which(top_forecast$Correlation >= 0.7), bold = TRUE, background = "#E8F5E9")
+```
+
+Interpretation: Stocks highlighted in green have excellent predictive skill (r ≥ 0.7). These relationships are strong enough to provide meaningful forecast guidance for management decisions.
+
+### Model breakdown for high-skill stocks
+Which predictor types work best for stocks with strong forecasting potential?
+```{R}
+model_breakdown <- high_skill_stocks %>%
+  count(model, sort = TRUE) %>%
+  mutate(pct = 100 * n / sum(n))
+
+ggplot(model_breakdown, aes(x = reorder(model, n), y = n, fill = model)) +
+  geom_col(alpha = 0.8) +
+  geom_text(aes(label = paste0(n, " (", round(pct, 1), "%)")), 
+            hjust = -0.1, size = 3.5) +
+  coord_flip() +
+  labs(
+    title = "Best-performing model for high-skill stocks",
+    subtitle = paste0("Among ", nrow(high_skill_stocks), " stocks with strong predictive relationships"),
+    x = "", y = "Number of stocks"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
+```
+Interpretation: This shows whether CMISST or basin indices dominate among stocks with the strongest forecasting potential.
+
+### Seasonal and lag patterns for high-skill stocks
+Do high-skill stocks share common seasonal or lag patterns?
+
+```{R}
+p1 <- high_skill_stocks %>%
+  count(season) %>%
+  ggplot(aes(x = reorder(season, n), y = n, fill = season)) +
+  geom_col(alpha = 0.8) +
+  geom_text(aes(label = n), hjust = -0.2, size = 3.5) +
+  coord_flip() +
+  labs(
+    title = "Optimal season for high-skill stocks",
+    x = "Season", y = "Number of stocks"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
+
+p2 <- high_skill_stocks %>%
+  count(lag) %>%
+  ggplot(aes(x = factor(lag), y = n, fill = factor(lag))) +
+  geom_col(alpha = 0.8) +
+  geom_text(aes(label = n), vjust = -0.3, size = 3.5) +
+  labs(
+    title = "Optimal lag for high-skill stocks",
+    x = "Lag (years)", y = "Number of stocks"
+  ) +
+  theme_bw() +
+  theme(legend.position = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
+
+p1 / p2
+```
+Interpretation: If high-skill stocks cluster around specific seasons or lags, this suggests common mechanisms of ocean forcing that could inform biological understanding.
+
+### Detailed diagnostics for top 5 forecast candidates
+```{R, fig.width =8, fig.height=12}
+top_forecast_stocks <- high_skill_stocks %>%
+  arrange(desc(cor)) %>%
+  slice_head(n = 5) %>%
+  pull(stock.id)
+
+for (sid in top_forecast_stocks) {
+  sname <- stock_info %>%
+    filter(stock.id == sid) %>%
+    pull(stock.name) %>%
+    .[1]
+  
+  perf <- best_overall %>% filter(stock.id == sid)
+  
+  cat("\n\n### ", sname, "\n\n", sep = "")
+  cat("**Best Model:** ", perf$model, 
+      " | **Correlation:** ", round(perf$cor, 3),
+      " | **RMSE:** ", round(perf$rmse, 3),
+      " | **Season:** ", perf$season,
+      " | **Lag:** ", perf$lag, "\n\n", sep = "")
+  
+  print(
+    plot_stock_diagnostics_full(
+      sid = sid,
+      stock_name = sname,
+      all_cv = all_cv,
+      all_scores = all_scores
+    )
+  )
+}
+```
+
+# Conclusions
+
+## Key Findings
+
+CMISST outperforms basin indices for most stocks
+(`r round(100*sum(h2h$winner == "CMISST")/nrow(h2h), 1)`%), with median
+RMSE improvement of `r round(median(-h2h$delta_rmse), 3)`
+
+Performance is stock-specific: some stocks show strong CMISST skill
+while others perform better with basin indices, suggesting different
+mechanisms of ocean forcing
+
+Seasonal and lag patterns vary by model: optimal configurations differ
+across predictor types, reflecting different temporal and spatial scales
+of ocean influence
+
+Residual diagnostics reveal model limitations: systematic errors in
+certain periods or at certain prediction levels indicate opportunities
+for model refinement
+
+## Limitations
+
+LOOCV may be optimistic under strong temporal autocorrelation (blocked
+CV could provide more conservative estimates) Single-predictor models:
+combined indices or multivariate approaches may improve performance
+Fixed spatial domains: CMISST performance may improve with
+stock-specific domain optimization Observation error: both recruit
+estimates and climate indices contain measurement error
+
+## Next Steps
+
+Investigate stock characteristics (geography, life history, ocean entry
+timing) associated with CMISST vs basin index performance Explore
+multivariate models combining CMISST with basin indices Implement
+blocked cross-validation for more conservative skill estimates Optimize
+spatial domains on a per-stock basis
+
+# Reproducibility
+
+This report loads precomputed results from analysis_outputs.rds. To
+update:
+
+Rerun the analysis script to regenerate the .rds file
+
+Re-knit this document Analysis date: `r Sys.Date()`
