@@ -1,7 +1,6 @@
 ---
 title: "Stock-Specific Ocean Indices (CMISST) vs Basin-Scale Climate Indices"
 subtitle: "Performance Evaluation and Diagnostics"
-author: "Your Name"
 date: "`r Sys.Date()`"
 output:
   html_document:
@@ -46,7 +45,7 @@ prod_data  <- bundle$prod_data
 
 stopifnot(is.data.frame(all_scores), is.data.frame(all_cv), is.data.frame(stock_info))
 stopifnot(all(c("stock.id","stock.name") %in% names(stock_info)))
-diag_file <- "v5_diagnostics.R"
+diag_file <- "analysis/diagnostics.R"
 stopifnot(file.exists(diag_file))
 source(diag_file)
 # Use weighted period for selection if available
@@ -100,7 +99,7 @@ high_skill_stocks <- best_overall %>%
 
 ```
 
-# Executive Summary
+# Summary
 
 This report evaluates the performance of stock-specific ocean indices
 (CMISST) compared to basin-scale climate indices (PDO, NPGO, ONI) for

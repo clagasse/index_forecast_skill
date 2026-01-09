@@ -4,14 +4,15 @@ library(pacea)
 
 stock_info <- read.csv("data/filtered_data/stock_info2026-01-05.csv")
 prod_data  <- read.csv("data/filtered_data/salmon_productivity_compilation2026-01-05.csv")
+load(file.path("data","oceanSSTData.RData"))  # loads oceanData_ERSST
 
-source(file.path("tmp","get_index.R"))
-source(file.path("tmp","crossValidation.R"))
-load(file.path("tmp","oceanSSTData.RData"))  # loads oceanData_ERSST
+source(file.path("analysis","get_index.R"))
+source(file.path("analysis","diagnostics.R"))
+source(file.path("analysis","analysis_funs.R"))
 
-source("v5_diagnostics.R")
-source("v5_analysis_funs.R")
+## Choose indices to use for analysis
 
+#seasonal indices
 indices_seasonal <- list(
   PDO  = monthly_to_seasonal_wide(pdo, anomaly),
   NPGO = monthly_to_seasonal_wide(npgo, anomaly),
@@ -28,9 +29,7 @@ indices_annual <- list(
   BI        = bi
 )
 
-# ====
-# 1. DEFINE SPATIAL DOMAINS
-# ====
+#define spatial domains for analysis
 spatial_domains <- list(
   "Full_NP"         = c(158, 246, 10, 62), # Original Burke et al. extent
   "Coastal_NEP"     = c(220, 246, 40, 62), # Coastal Northeast Pacific (BC/AK)
@@ -39,21 +38,14 @@ spatial_domains <- list(
 )
 
 
-# ====
-# 4. RUN FOR ALL STOCKS
-# ====
+
+# choose stocks to run ----------------------------------------------------
 
 # Assuming you have:
 # - prod_data (salmon_productivity_compilation)
 # - stock_info (stock_info2026-01-05.csv)
 # - oceanData_ERSST (loaded from oceanSSTData.RData)
-# - pdo_seasonal, npgo_seasonal, oni_seasonal (monthly → seasonal)
-
-# Filter to target stocks (e.g., BC Chinook with ≥15 years data)
-target_stocks <- stock_info %>%
-  filter(state == "BC", species == "Chinook") %>%
-  distinct(stock.id, stock.name) %>%
-  slice(1)
+# - seasonal indices
 
 target_stocks <- stock_info %>%
   left_join(
@@ -76,7 +68,8 @@ target_stocks <- stock_info %>%
 
 
 
-# Run grid search for all stocks
+# run CMISST grid search and performance metrics for stocks ---------------
+
 results_list <- list()
 
 for (i in seq_len(nrow(target_stocks))) {
@@ -107,17 +100,10 @@ for (i in seq_len(nrow(target_stocks))) {
   }
 }
 
-
-
-#save(results_list, file = "index_comparison_spatial.Rds")
-
-# ====
-# 5. CONSOLIDATE and save RESULTS
-# ====
+# consolidate and save results --------------------------------------------
 
 comparison_all <- bind_rows(lapply(results_list, `[[`, "scores"))
 all_cv         <- bind_rows(lapply(results_list, `[[`, "cv"))
-
 
 saveRDS(
   list(
@@ -129,9 +115,9 @@ saveRDS(
   file = "analysis_outputs.rds"
 )
 
-# ====
-# 6. IDENTIFY BEST MODELS PER STOCK
-# ====
+
+
+# choose best models from performance metrics -----------------------------
 
 best_models <- comparison_all %>%
   filter(n >= 12) %>%               # Ensure minimum sample size
@@ -156,16 +142,6 @@ best_by_stock_model <- comparison_all %>%
   ungroup()
 
 
-
-# ====
-# 7. SUMMARY: Which domain wins most often?
-# ====
-
-domain_summary <- best_models %>%
-  filter(model == "CMISST") %>%
-  count(domain, sort = TRUE)
-
-print(domain_summary)
 
 # ====
 # 8. Plot Diagnostics
@@ -200,99 +176,99 @@ for (i in seq_len(nrow(target_stocks))) {
 # ====
 # RELIABILITY REPORT: Best Model per Stock
 # ====
-
-min_n <- 12
-
-# Find best CMISST config per stock (by RMSE)
-cmisst_best <- comparison_all %>%
-  filter(model == "CMISST", n >= min_n) %>%
-  group_by(stock.id, stock) %>%
-  slice_min(rmse, n = 1, with_ties = FALSE) %>%
-  ungroup()
-
-# Find best index per stock
-index_best <- comparison_all %>%
-  filter(model %in% c("PDO", "NPGO", "ONI"), n >= min_n) %>%
-  group_by(stock.id, stock) %>%
-  slice_min(rmse, n = 1, with_ties = FALSE) %>%
-  ungroup()
-
-# Combine and format
-reliability_report <- bind_rows(
-  cmisst_best %>% mutate(type = "CMISST"),
-  index_best %>% mutate(type = "Best Index")
-) %>%
-  select(stock, type, model, domain, season, lag, 
-         cor, rmse, bias, mase, dir_acc, n) %>%
-  arrange(stock, type)
-
-print(reliability_report)
-
-
-p_reliability <- cmisst_best %>%
-  ggplot(aes(x = rmse, y = bias, size = dir_acc, color = domain)) +
-  geom_hline(yintercept = 0, linetype = 2, color = "grey50") +
-  geom_vline(xintercept = median(cmisst_best$rmse, na.rm = TRUE), 
-             linetype = 2, color = "grey50") +
-  geom_point(alpha = 0.7) +
-  scale_size_continuous(range = c(2, 8), labels = scales::percent) +
-  labs(
-    title = "CMISST Forecast Reliability by Stock",
-    subtitle = "Best domain/season/lag per stock; ideal = low RMSE, near-zero bias, high directional accuracy",
-    x = "RMSE (log1p recruits)",
-    y = "Bias (mean prediction error)",
-    size = "Directional\nAccuracy",
-    color = "Best Domain"
-  ) +
-  theme_bw()
-
-print(p_reliability)
-ggsave("diagnostics/reliability_scatter.pdf", p_reliability, width = 10, height = 7)
-
-mase_comparison <- bind_rows(
-  cmisst_best %>% mutate(type = "CMISST"),
-  index_best %>% mutate(type = "Best Index")
-) %>%
-  mutate(stock = fct_reorder(stock, mase))
-
-p_mase <- mase_comparison %>%
-  ggplot(aes(x = stock, y = mase, color = type, shape = type)) +
-  geom_hline(yintercept = 1, linetype = 2, color = "red", linewidth = 0.8) +
-  geom_point(size = 3, alpha = 0.8) +
-  coord_flip() +
-  scale_color_manual(values = c("CMISST" = "#1b9e77", "Best Index" = "#d95f02")) +
-  labs(
-    title = "Forecast Skill vs Naive Baseline (MASE)",
-    subtitle = "MASE < 1 = model beats 'no-change' forecast; MASE > 1 = naive forecast is better",
-    x = NULL, y = "MASE (Mean Absolute Scaled Error)",
-    color = "Model Type", shape = "Model Type"
-  ) +
-  theme_bw()
-
-print(p_mase)
-ggsave("diagnostics/mase_comparison.pdf", p_mase, width = 10, height = 8)
-
-
-p_dir_acc <- cmisst_best %>%
-  mutate(stock = fct_reorder(stock, dir_acc)) %>%
-  ggplot(aes(x = stock, y = dir_acc, fill = domain)) +
-  geom_col() +
-  geom_hline(yintercept = 0.5, linetype = 2, color = "red") +
-  coord_flip() +
-  scale_y_continuous(labels = scales::percent) +
-  labs(
-    title = "CMISST Directional Accuracy by Stock",
-    subtitle = "% of years where model correctly predicted above/below average; >70% = reliable",
-    x = NULL, y = "Directional Accuracy",
-    fill = "Best Domain"
-  ) +
-  theme_bw()
-
-print(p_dir_acc)
-ggsave("diagnostics/directional_accuracy.pdf", p_dir_acc, width = 10, height = 8)
-
-
 # 
+# min_n <- 12
+# 
+# # Find best CMISST config per stock (by RMSE)
+# cmisst_best <- comparison_all %>%
+#   filter(model == "CMISST", n >= min_n) %>%
+#   group_by(stock.id, stock) %>%
+#   slice_min(rmse, n = 1, with_ties = FALSE) %>%
+#   ungroup()
+# 
+# # Find best index per stock
+# index_best <- comparison_all %>%
+#   filter(model %in% c("PDO", "NPGO", "ONI"), n >= min_n) %>%
+#   group_by(stock.id, stock) %>%
+#   slice_min(rmse, n = 1, with_ties = FALSE) %>%
+#   ungroup()
+# 
+# # Combine and format
+# reliability_report <- bind_rows(
+#   cmisst_best %>% mutate(type = "CMISST"),
+#   index_best %>% mutate(type = "Best Index")
+# ) %>%
+#   select(stock, type, model, domain, season, lag, 
+#          cor, rmse, bias, mase, dir_acc, n) %>%
+#   arrange(stock, type)
+# 
+# print(reliability_report)
+# 
+# 
+# p_reliability <- cmisst_best %>%
+#   ggplot(aes(x = rmse, y = bias, size = dir_acc, color = domain)) +
+#   geom_hline(yintercept = 0, linetype = 2, color = "grey50") +
+#   geom_vline(xintercept = median(cmisst_best$rmse, na.rm = TRUE), 
+#              linetype = 2, color = "grey50") +
+#   geom_point(alpha = 0.7) +
+#   scale_size_continuous(range = c(2, 8), labels = scales::percent) +
+#   labs(
+#     title = "CMISST Forecast Reliability by Stock",
+#     subtitle = "Best domain/season/lag per stock; ideal = low RMSE, near-zero bias, high directional accuracy",
+#     x = "RMSE (log1p recruits)",
+#     y = "Bias (mean prediction error)",
+#     size = "Directional\nAccuracy",
+#     color = "Best Domain"
+#   ) +
+#   theme_bw()
+# 
+# print(p_reliability)
+# ggsave("diagnostics/reliability_scatter.pdf", p_reliability, width = 10, height = 7)
+# 
+# mase_comparison <- bind_rows(
+#   cmisst_best %>% mutate(type = "CMISST"),
+#   index_best %>% mutate(type = "Best Index")
+# ) %>%
+#   mutate(stock = fct_reorder(stock, mase))
+# 
+# p_mase <- mase_comparison %>%
+#   ggplot(aes(x = stock, y = mase, color = type, shape = type)) +
+#   geom_hline(yintercept = 1, linetype = 2, color = "red", linewidth = 0.8) +
+#   geom_point(size = 3, alpha = 0.8) +
+#   coord_flip() +
+#   scale_color_manual(values = c("CMISST" = "#1b9e77", "Best Index" = "#d95f02")) +
+#   labs(
+#     title = "Forecast Skill vs Naive Baseline (MASE)",
+#     subtitle = "MASE < 1 = model beats 'no-change' forecast; MASE > 1 = naive forecast is better",
+#     x = NULL, y = "MASE (Mean Absolute Scaled Error)",
+#     color = "Model Type", shape = "Model Type"
+#   ) +
+#   theme_bw()
+# 
+# print(p_mase)
+# ggsave("diagnostics/mase_comparison.pdf", p_mase, width = 10, height = 8)
+# 
+# 
+# p_dir_acc <- cmisst_best %>%
+#   mutate(stock = fct_reorder(stock, dir_acc)) %>%
+#   ggplot(aes(x = stock, y = dir_acc, fill = domain)) +
+#   geom_col() +
+#   geom_hline(yintercept = 0.5, linetype = 2, color = "red") +
+#   coord_flip() +
+#   scale_y_continuous(labels = scales::percent) +
+#   labs(
+#     title = "CMISST Directional Accuracy by Stock",
+#     subtitle = "% of years where model correctly predicted above/below average; >70% = reliable",
+#     x = NULL, y = "Directional Accuracy",
+#     fill = "Best Domain"
+#   ) +
+#   theme_bw()
+# 
+# print(p_dir_acc)
+# ggsave("diagnostics/directional_accuracy.pdf", p_dir_acc, width = 10, height = 8)
+# 
+# 
+# # 
 # 
 # p_dist_rmse <- best_by_stock_model %>%
 #   mutate(model = factor(model, levels = c("CMISST","PDO","NPGO","ONI"))) %>%
