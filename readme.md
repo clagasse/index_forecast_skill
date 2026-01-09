@@ -1,11 +1,4 @@
----
-editor_options: 
-  markdown: 
-    wrap: sentence
----
-
-This repository implements the CMISST (Covariance Map Index with SST) methodology as described in Burke et al. (2025).
-It provides a scalable pipeline to generate stock-specific ocean indices and compare their predictive performance against basin-scale climate indices (PDO, NPGO, ONI,etc.) using salmon productivity data.
+This repository implements the CMISST (Covariance Map Index with SST) methodology as described in Burke et al. (2025). It provides a scalable pipeline to generate stock-specific ocean indices and compare their predictive performance against basin-scale climate indices (PDO, NPGO, ONI,etc.) using salmon productivity data.
 
 📂 Repository Structure
 
